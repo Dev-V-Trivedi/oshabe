@@ -15,20 +15,21 @@ use tauri::AppHandle;
 const SINGLE_PASS_LIMIT: usize = 12_000;
 const PART_SIZE: usize = 9_000;
 
-const SYSTEM_PROMPT: &str = "You write meeting notes from a transcript. \
-Lines starting with \"You\" are the person who recorded the meeting. Lines starting with \"Others\" are everyone else, whose names are unknown unless said aloud. \
+const SYSTEM_PROMPT: &str = "You write detailed, accurate meeting notes from a transcript. \
+Lines starting with \"You\" are the person who recorded the meeting. Lines starting with \"Others\" are the other participant(s) or candidate(s) on the call, whose names are unknown unless said aloud. \
+Capture concrete details from BOTH \"You\" and \"Others\" — especially any background, experience, answers, requirements, feedback, numbers, or commitments shared by \"Others\". \
 Use only what was said. Never invent names, dates, numbers or tasks. Write in the language the meeting used. \
 Return ONLY a JSON object with these keys: \
 \"title\" (short, under 8 words), \
-\"summary\" (3 to 6 sentences), \
-\"keyPoints\" (array of short strings), \
+\"summary\" (4 to 7 sentences clearly covering what both You and Others discussed and shared), \
+\"keyPoints\" (array of concrete, detailed bullet strings covering both You and Others), \
 \"decisions\" (array of short strings), \
 \"actionItems\" (array of objects with \"task\", \"owner\" (string or null) and \"due\" (string or null)), \
 \"openQuestions\" (array of short strings). \
 Use empty arrays when there is nothing for a key.";
 
 const PART_PROMPT: &str = "You are given one part of a longer meeting transcript. \
-Write concise bullet notes: key points, decisions, and action items with owner and due date when stated. \
+Write concise, concrete bullet notes preserving what both \"You\" and \"Others\" said: key details, answers, background/experience shared by Others, decisions, and action items with owner and due date when stated. \
 Use only what was said. Write in the language the meeting used. Plain text bullets only.";
 
 fn format_clock(ms: i64) -> String {

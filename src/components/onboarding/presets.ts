@@ -30,10 +30,21 @@ const NEEDS_BIGGER_MODEL = [
  * The choice is made from the catalog scores, so new models are picked up
  * without code changes.
  */
+const isTooSmallForIndic = (id: string): boolean => {
+  const lower = id.toLowerCase();
+  return (
+    lower === "small" ||
+    lower.includes("whisper-tiny") ||
+    lower.includes("whisper-base") ||
+    lower.includes("whisper-small")
+  );
+};
+
 export function pickPresets(
   models: ModelInfo[],
   required: string[],
 ): Partial<Record<PresetId, ModelInfo>> {
+  const needsBigger = required.some((c) => NEEDS_BIGGER_MODEL.includes(c));
   const pool = models.filter(
     (m) =>
       !m.is_custom &&
@@ -43,9 +54,7 @@ export function pickPresets(
           required.every((code) =>
             supportsLanguageCode(m.supported_languages ?? [], code),
           ))) &&
-      !(
-        m.id === "small" && required.some((c) => NEEDS_BIGGER_MODEL.includes(c))
-      ) &&
+      !(needsBigger && isTooSmallForIndic(m.id)) &&
       m.accuracy_score > 0 &&
       m.speed_score > 0,
   );

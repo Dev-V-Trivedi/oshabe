@@ -31,27 +31,28 @@ enum Item {
     Visarga,
 }
 
-/// Sample text handed to Whisper as its initial prompt in Hinglish mode. It is
-/// Hindi in English letters with English words kept in English, which steers
-/// the model to write the same way.
-pub const HINGLISH_PROMPT: &str = "Toh yeh abhi test ke liye hai. What we deployed is live, once everything is fixed, toh ek baar check karte hain. Meeting mein action items aur next steps discuss karenge, phir update bhej dena.";
+/// Short Roman-script style cue handed to Whisper in Hinglish mode.
+/// Kept intentionally brief so Whisper never echoes long conversational
+/// sentences on noisy or quiet chunks.
+pub const HINGLISH_PROMPT: &str = "Hinglish, English, Hindi: okay, theek hai, let's check.";
 
 /// Roman-letter sample prompt for a language code (`hi`, `te`, `kn-IN` ...).
 /// `None` when the language has no Roman mode.
 pub fn roman_prompt(lang: &str) -> Option<&'static str> {
     Some(match lang.split(['-', '_']).next().unwrap_or("") {
-        // Auto-detect: the language is unknown up front, so use the Hindi sample.
-        // Anything still written in a native script is converted afterwards.
-        "hi" | "ne" | "auto" => HINGLISH_PROMPT,
-        "mr" => "Mi aata meeting madhe aahe. Marathi madhe bolto, pan English words pan vaparto. Project update kasa aahe, next steps kay aahet, deploy zala ka?",
-        "te" => "Nenu ippudu meeting lo unnanu. Telugu lo matladutunnanu, kani English words kuda vadutanu. Project update ela undi, next steps enti, deploy chesara?",
-        "kn" => "Naanu ivattu meeting alli iddene. Kannada alli maatanaaduttiddene, aadre English words kooda ballutteve. Project update hege ide, next steps yenu, deploy maadidira?",
-        "gu" => "Hu atyare meeting ma chhu. Gujarati ma vaat karu chhu, pan English words pan vaparu chhu. Project update kem chhe, next steps shu chhe, deploy kari didhu?",
-        "ta" => "Naan ippo meeting la irukken. Tamil la pesuren, aana English words um use pannuven. Project update eppadi irukku, next steps enna, deploy pannitingala?",
-        "bn" => "Ami ekhon meeting e achhi. Bangla te kotha bolchi, kintu English words o bolbo. Project update kemon achhe, next steps ki, deploy kora hoyeche?",
-        "ml" => "Njan ippol meeting il aanu. Malayalam il samsarikkunnu, pakshe English words um upayogikkum. Project update engane und, next steps entha, deploy cheythoo?",
-        "pa" => "Main hun meeting vich haan. Punjabi vich gall kardan, par English words vi vartanda haan. Project update kiven aa, next steps ki ne, deploy ho gaya?",
-        "ur" => "Main abhi meeting mein hoon. Urdu mein baat kar raha hoon, lekin English words bhi istemal karta hoon. Project update kaisa hai, next steps kya hain, deploy ho gaya?",
+        // Auto-detect: neutral Roman-script cue covering English, Hinglish, and Telgish.
+        // Anything still written in a native Indic script is romanized afterwards.
+        "auto" => "English, Hinglish, Telgish: okay, let's check.",
+        "hi" | "ne" => HINGLISH_PROMPT,
+        "mr" => "Marathi, English: okay, theek aahe, let's check.",
+        "te" => "Telgish, Telugu, English: okay, sare, let's check.",
+        "kn" => "Kannada, English: okay, sari, let's check.",
+        "gu" => "Gujarati, English: okay, saras, let's check.",
+        "ta" => "Tamil, English: okay, sari, let's check.",
+        "bn" => "Bengali, English: okay, theek achhe, let's check.",
+        "ml" => "Malayalam, English: okay, sheri, let's check.",
+        "pa" => "Punjabi, English: okay, theek hai, let's check.",
+        "ur" => "Urdu, English: okay, theek hai, let's check.",
         _ => return None,
     })
 }

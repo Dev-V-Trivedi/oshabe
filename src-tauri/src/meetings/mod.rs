@@ -24,16 +24,22 @@ use store::MeetingStore;
 use tauri::{AppHandle, Emitter, Manager};
 
 /// Shortest and longest piece of audio sent to the speech model at once.
-const MIN_FLUSH_SECS: f32 = 6.0;
-const MAX_FLUSH_SECS: f32 = 28.0;
+const MIN_FLUSH_SECS: f32 = 2.5;
+const MAX_FLUSH_SECS: f32 = 14.0;
 /// Pieces shorter than this are not worth transcribing.
-const MIN_SPEECH_SECS: f32 = 0.4;
+const MIN_SPEECH_SECS: f32 = 0.6;
 /// A pause this long ends a piece early (computer audio is silent between talk).
-const GAP_FLUSH: Duration = Duration::from_millis(1_500);
+const GAP_FLUSH: Duration = Duration::from_millis(1_200);
 /// Length of trailing quiet that marks a natural break.
-const QUIET_TAIL_SECS: f32 = 0.6;
-/// Below this RMS level a piece is treated as silence.
-const SILENCE_RMS: f32 = 0.0015;
+const QUIET_TAIL_SECS: f32 = 0.55;
+/// Below this RMS level a microphone piece is treated as silence.
+const SILENCE_RMS: f32 = 0.005;
+/// Below this RMS level a digital system-audio (Others) piece is treated as silence.
+const SILENCE_RMS_SYSTEM: f32 = 0.0015;
+/// Above this RMS level on a microphone chunk, active speech is occurring.
+const VOICE_RMS_MIC: f32 = 0.010;
+/// Above this RMS level on system loopback, active speech is occurring.
+const VOICE_RMS_SYSTEM: f32 = 0.0025;
 /// How far back to look for the other side's words when removing echo.
 const ECHO_WINDOW_MS: i64 = 40_000;
 
@@ -294,6 +300,22 @@ impl MeetingManager {
         for capture in running.captures {
             capture.stop();
         }
+        // Guard `worker.join()` with a tight 3-second cancel watchdog so an
+        // in-flight slow CPU transcription can never stall Stop Meeting.
+        let (join_tx, join_rx) = mpsc::channel();
+        let cancel_app = self.app.clone();
+        let cancel_id = id;
+        let stop_watchdog = std::thread::spawn(move || {
+            if let Err(RecvTimeoutError::Timeout) = join_rx.recv_timeout(Duration::from_secs(3)) {
+                warn!(
+                    "Meeting {}: stop waiting on in-flight transcription past 3s, cancelling it",
+                    cancel_id
+                );
+                if let Some(tm) = cancel_app.try_state::<Arc<TranscriptionManager>>() {
+                    tm.cancel_transcription();
+                }
+            }
+        });
         let segments = match running.worker.join() {
             Ok(n) => n,
             Err(_) => {
@@ -301,6 +323,8 @@ impl MeetingManager {
                 0
             }
         };
+        let _ = join_tx.send(());
+        let _ = stop_watchdog.join();
         if segments == 0 {
             let _ = self.app.emit(
                 "meeting-error",
@@ -363,7 +387,18 @@ impl TrackBuf {
         }
     }
 
+    fn voice_threshold(&self) -> f32 {
+        match self.track {
+            Track::You => VOICE_RMS_MIC,
+            Track::Others => VOICE_RMS_SYSTEM,
+        }
+    }
+
     fn push(&mut self, chunk: Vec<f32>, elapsed_ms: i64) {
+        let chunk_rms = rms(&chunk);
+        if self.samples.is_empty() && chunk_rms < self.voice_threshold() {
+            return;
+        }
         if self.samples.is_empty() {
             let chunk_ms = (chunk.len() as f64 * 1000.0 / TARGET_RATE as f64) as i64;
             self.start_ms = (elapsed_ms - chunk_ms).max(0);
@@ -399,7 +434,170 @@ fn tail_is_quiet(samples: &[f32]) -> bool {
     if samples.len() < n {
         return false;
     }
-    rms(&samples[samples.len() - n..]) < SILENCE_RMS
+    let tail_rms = rms(&samples[samples.len() - n..]);
+    if tail_rms < SILENCE_RMS {
+        return true;
+    }
+    let overall_rms = rms(samples);
+    overall_rms > 0.012 && tail_rms < overall_rms * 0.28
+}
+
+/// Normalize speech chunk peak toward 0.8 so audio transcribes clearly in Whisper.
+/// Microphone audio (`Track::You`) caps gain at 2.5x and requires `peak >= 0.04`
+/// so ambient room hiss is never amplified into hallucinations.
+/// System loopback (`Track::Others`) is clean digital audio with no room hiss,
+/// so quieter remote voices (`peak >= 0.008`) can safely be boosted up to 8.0x.
+fn normalize_audio(samples: &mut [f32], track: Track) {
+    let peak = samples.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+    let (min_peak, max_gain) = match track {
+        Track::You => (0.04f32, 2.5f32),
+        Track::Others => (0.008f32, 8.0f32),
+    };
+    if peak >= min_peak && peak < 0.65 {
+        let gain = (0.8 / peak).min(max_gain);
+        for s in samples.iter_mut() {
+            *s = (*s * gain).clamp(-1.0, 1.0);
+        }
+    }
+}
+
+fn is_unexpected_foreign_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0370}'..='\u{03FF}'
+            | '\u{0400}'..='\u{04FF}'
+            | '\u{0590}'..='\u{05FF}'
+            | '\u{0600}'..='\u{06FF}'
+            | '\u{3040}'..='\u{30FF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{AC00}'..='\u{D7A3}'
+    )
+}
+
+fn expects_latin_or_indic(selected_language: &str, romanize_output: bool) -> bool {
+    let base = selected_language.split(['-', '_']).next().unwrap_or("auto");
+    if romanize_output && base == "auto" {
+        return true;
+    }
+    matches!(
+        base,
+        "en" | "hi" | "te" | "ta" | "mr" | "bn" | "gu" | "kn" | "ml" | "pa" | "ne"
+    )
+}
+
+fn sanitize_meeting_text(text: &str, selected_language: &str, romanize_output: bool) -> String {
+    let cleaned = text.replace('\u{FFFD}', "");
+    if !expects_latin_or_indic(selected_language, romanize_output) {
+        return cleaned;
+    }
+    let words: Vec<&str> = cleaned.split_whitespace().collect();
+    if words.is_empty() {
+        return String::new();
+    }
+    let mut kept = Vec::with_capacity(words.len());
+    let mut foreign_words = 0usize;
+    for w in &words {
+        if w.chars().any(is_unexpected_foreign_char) {
+            foreign_words += 1;
+        } else {
+            kept.push(*w);
+        }
+    }
+    if foreign_words > 0 && (foreign_words as f32 / words.len() as f32) >= 0.20 {
+        return String::new();
+    }
+    if foreign_words >= 3 {
+        return String::new();
+    }
+    kept.join(" ")
+}
+
+fn is_hallucination(text: &str) -> bool {
+    let lower = text.trim().to_lowercase();
+    let stripped = lower.trim_matches(|c: char| !c.is_alphanumeric()).trim();
+    if matches!(
+        stripped,
+        "" | "blank_audio"
+            | "music"
+            | "applause"
+            | "laughter"
+            | "silence"
+            | "inaudible"
+            | "thank you for watching"
+            | "thanks for watching"
+            | "subtitles by the amara.org community"
+            | "translated by"
+            | "karte hain"
+            | "bhej dena"
+            | "update bhej dena"
+            | "karenge, phir update bhej dena"
+            | "yeh abhi test ke liye hai"
+            | "toh yeh abhi test ke liye hai"
+            | "hinglish, english, hindi: okay, theek hai, let's check"
+            | "telgish, telugu, english: okay, sare, let's check"
+            | "english, hinglish, telgish: okay, let's check"
+    ) || (lower.starts_with('[') && lower.ends_with(']'))
+        || (lower.starts_with('(') && lower.ends_with(')'))
+    {
+        return true;
+    }
+    if lower.contains("phir update bhej dena")
+        || lower.contains("yeh abhi test ke liye hai")
+        || lower.contains("hinglish, english, hindi:")
+        || lower.contains("telgish, telugu, english:")
+        || lower.contains("english, hinglish, telgish:")
+    {
+        return true;
+    }
+    for w in text.split_whitespace() {
+        if w.chars().count() > 35 {
+            return true;
+        }
+    }
+    let words: Vec<&str> = text.split_whitespace().collect();
+    if words.len() >= 3 {
+        let mut repeat_count = 1;
+        for i in 1..words.len() {
+            if words[i].eq_ignore_ascii_case(words[i - 1]) {
+                repeat_count += 1;
+                if repeat_count >= 3 {
+                    return true;
+                }
+            } else {
+                repeat_count = 1;
+            }
+        }
+        for window in 1..=4usize {
+            if words.len() < window * 2 {
+                continue;
+            }
+            let mut start = 0;
+            while start + window * 2 <= words.len() {
+                let mut repeats = 1usize;
+                let mut i = start + window;
+                while i + window <= words.len()
+                    && (0..window).all(|k| words[i + k].eq_ignore_ascii_case(words[i - window + k]))
+                {
+                    repeats += 1;
+                    i += window;
+                }
+                if repeats >= 2 && ((repeats * window) as f32 / words.len() as f32) > 0.65 {
+                    return true;
+                }
+                start += 1;
+            }
+        }
+        if words.len() >= 6 {
+            let mut unique = std::collections::HashSet::new();
+            for w in &words {
+                unique.insert(w.to_lowercase());
+            }
+            if (unique.len() as f32 / words.len() as f32) < 0.35 {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn words(text: &str) -> Vec<String> {
@@ -436,6 +634,7 @@ struct Worker {
     store: Arc<MeetingStore>,
     meeting_id: i64,
     recent_others: Vec<(i64, String)>,
+    last_saved_text: String,
     error_reported: bool,
     saved: usize,
     /// Pieces in a row that took longer to transcribe than they lasted.
@@ -443,10 +642,9 @@ struct Worker {
     slow_reported: bool,
 }
 
-/// After stopping, the worker keeps transcribing what is still queued. When the
-/// model is slower than real time that queue can take minutes, so give up on
-/// the rest after this long and keep what is already saved.
-const STOP_DRAIN_BUDGET: Duration = Duration::from_secs(90);
+/// After stopping, allow at most this long to finish any final partial speech
+/// chunk before returning immediately so Stop Meeting always feels instant.
+const STOP_DRAIN_BUDGET: Duration = Duration::from_secs(4);
 /// A piece is "slow" when transcribing it took this many times its length.
 const SLOW_FACTOR: f32 = 1.2;
 
@@ -501,12 +699,17 @@ impl Worker {
     }
 
     fn flush(&mut self, buf: &mut TrackBuf, deadline: Option<Instant>) {
-        let samples = std::mem::take(&mut buf.samples);
-        if (samples.len() as f32 / TARGET_RATE as f32) < MIN_SPEECH_SECS
-            || rms(&samples) < SILENCE_RMS
+        let mut samples = std::mem::take(&mut buf.samples);
+        let silence_floor = match buf.track {
+            Track::You => SILENCE_RMS,
+            Track::Others => SILENCE_RMS_SYSTEM,
+        };
+        let min_rms = (buf.voice_threshold() * 0.5).max(silence_floor);
+        if (samples.len() as f32 / TARGET_RATE as f32) < MIN_SPEECH_SECS || rms(&samples) < min_rms
         {
             return;
         }
+        normalize_audio(&mut samples, buf.track);
 
         let tm = self.app.state::<Arc<TranscriptionManager>>();
         if !self.wait_for_model(&tm, deadline) {
@@ -518,17 +721,30 @@ impl Worker {
         let started = Instant::now();
         let result = tm.transcribe(samples);
         self.note_speed(audio_secs, started.elapsed().as_secs_f32());
+        let settings = get_settings(&self.app);
         let text = match result {
-            Ok(t) => t.trim().to_string(),
+            Ok(t) => {
+                let sanitized = sanitize_meeting_text(
+                    t.trim(),
+                    &settings.selected_language,
+                    settings.romanize_output,
+                );
+                tidy::tidy_text(&sanitized)
+            }
             Err(e) => {
                 warn!("Meeting chunk failed: {}", e);
                 self.report(e.to_string());
                 return;
             }
         };
-        if text.chars().filter(|c| c.is_alphanumeric()).count() < 2 {
+        if text.chars().filter(|c| c.is_alphanumeric()).count() < 2 || is_hallucination(&text) {
             return;
         }
+        if text == self.last_saved_text {
+            debug!("Dropped duplicate consecutive meeting segment: {}", text);
+            return;
+        }
+        self.last_saved_text = text.clone();
 
         match buf.track {
             Track::Others => {
@@ -594,6 +810,7 @@ fn run_worker(
         store,
         meeting_id,
         recent_others: Vec::new(),
+        last_saved_text: String::new(),
         error_reported: false,
         saved: 0,
         slow_streak: 0,
@@ -604,19 +821,11 @@ fn run_worker(
     let mut last_level_emit = Instant::now();
     let mut was_paused = false;
     let mut stop_seen_at: Option<Instant> = None;
-    let mut gave_up = false;
 
     loop {
         if stop.load(Ordering::SeqCst) {
-            let since = *stop_seen_at.get_or_insert_with(Instant::now);
-            if since.elapsed() > STOP_DRAIN_BUDGET {
-                warn!(
-                    "Meeting {}: transcription is behind, dropping the queued audio",
-                    meeting_id
-                );
-                gave_up = true;
-                break;
-            }
+            stop_seen_at.get_or_insert_with(Instant::now);
+            break;
         }
         let is_paused = paused.load(Ordering::SeqCst);
         if is_paused && !was_paused {
@@ -657,7 +866,7 @@ fn run_worker(
             );
             level = [0.0; 2];
         }
-        if !is_paused {
+        if !is_paused && !stop.load(Ordering::SeqCst) {
             for buf in bufs.iter_mut() {
                 if buf.should_flush(now) {
                     worker.flush(buf, None);
@@ -666,21 +875,37 @@ fn run_worker(
         }
     }
 
-    if gave_up {
-        let _ = worker.app.emit(
-            "meeting-error",
-            ErrorEvent {
-                meeting_id,
-                message: "stopped_early".to_string(),
-            },
-        );
-    } else {
-        // Shutting down: cap the model wait to what's left of the drain
-        // budget, not a fresh 120s.
-        let deadline = stop_seen_at.map(|t| t + STOP_DRAIN_BUDGET);
-        for buf in bufs.iter_mut() {
-            worker.flush(buf, deadline);
+    // Shutting down: flush any final partial buffer within the short drain budget.
+    let deadline = stop_seen_at.map(|t| t + STOP_DRAIN_BUDGET);
+    let (drain_tx, drain_rx) = mpsc::channel();
+    let watchdog = deadline.map(|d| {
+        let app = worker.app.clone();
+        let meeting_id = worker.meeting_id;
+        let timeout = d.saturating_duration_since(Instant::now());
+        std::thread::spawn(move || match drain_rx.recv_timeout(timeout) {
+            Ok(()) | Err(RecvTimeoutError::Disconnected) => {}
+            Err(RecvTimeoutError::Timeout) => {
+                warn!(
+                    "Meeting {}: drain exceeded budget, cancelling the stuck transcription",
+                    meeting_id
+                );
+                if let Some(tm) = app.try_state::<Arc<TranscriptionManager>>() {
+                    tm.cancel_transcription();
+                }
+            }
+        })
+    });
+    for buf in bufs.iter_mut() {
+        if let Some(d) = deadline {
+            if Instant::now() >= d {
+                break;
+            }
         }
+        worker.flush(buf, deadline);
+    }
+    let _ = drain_tx.send(());
+    if let Some(w) = watchdog {
+        let _ = w.join();
     }
     debug!("Meeting {} worker finished", meeting_id);
     worker.saved
