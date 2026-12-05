@@ -1291,30 +1291,49 @@ impl TranscriptionManager {
         // Without it, Hindi and friends come back with English words spelled
         // in the native script ("वाट वी डिप्लॉय"), which no transliteration
         // can turn back into real English.
-        let roman_prompt = if settings.romanize_output && model_is_whisper {
-            crate::audio_toolkit::romanize::roman_prompt(validated_language)
-        } else {
+        // Tiny/base Whisper models (38M–73M) cannot follow Roman-script style
+        // prompts reliably and instead echo them verbatim on noisy/quiet audio.
+        // Only pass `roman_prompt` to Small/Medium/Large/Turbo Whisper models.
+        let is_small_capacity_whisper =
+            active_model.contains("whisper-tiny") || active_model.contains("whisper-base");
+        let roman_prompt =
+            if settings.romanize_output && model_is_whisper && !is_small_capacity_whisper {
+                crate::audio_toolkit::romanize::roman_prompt(validated_language)
+            } else {
+                None
+            };
+        let family = if !model_is_whisper {
             None
-        };
-        let family =
-            if !model_is_whisper || (settings.custom_words.is_empty() && roman_prompt.is_none()) {
+        } else {
+            let mut prompt = String::new();
+            if let Some(sample) = roman_prompt {
+                prompt.push_str(sample);
+            }
+            if !settings.custom_words.is_empty() && !is_small_capacity_whisper {
+                if !prompt.is_empty() {
+                    prompt.push(' ');
+                }
+                prompt.push_str(&settings.custom_words.join(", "));
+            }
+            let initial_prompt = if prompt.is_empty() {
                 None
             } else {
-                let mut prompt = String::new();
-                if let Some(sample) = roman_prompt {
-                    prompt.push_str(sample);
-                }
-                if !settings.custom_words.is_empty() {
-                    if !prompt.is_empty() {
-                        prompt.push(' ');
-                    }
-                    prompt.push_str(&settings.custom_words.join(", "));
-                }
-                Some(RunExtension::Whisper(WhisperRunOptions {
-                    initial_prompt: Some(prompt),
-                    ..Default::default()
-                }))
+                Some(prompt)
             };
+            // Lock temperature to 0.0 (disable temperature fallback) and disable
+            // conditioning on previous tokens so Whisper never spirals into
+            // multi-script hallucinations on accented/noisy speech.
+            Some(RunExtension::Whisper(WhisperRunOptions {
+                initial_prompt,
+                condition_on_prev_tokens: Some(false),
+                temperature: Some(0.0),
+                temperature_inc: Some(0.0),
+                compression_ratio_thold: Some(2.2),
+                logprob_thold: Some(-1.0),
+                no_speech_thold: Some(0.6),
+                ..Default::default()
+            }))
+        };
 
         let run_plan = transcribe_cpp_run_plan(
             settings.translate_to_english,

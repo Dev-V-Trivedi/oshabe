@@ -552,7 +552,8 @@ jobs:
           releaseName: ${{ inputs.release-id && format('v{0}', steps.get-version.outputs.version) || '' }}
           releaseId: ${{ inputs.release-id }}
           assetNamePattern: ${{ steps.patch-release-name.outputs.platform }}
-          args: ${{ inputs.build-args }}
+          includeUpdaterJson: true
+          args: ${{ inputs.build-args }} --config src-tauri/tauri.updater.conf.json
 
       # Unsigned build: the signing variables must be ABSENT, not empty. Tauri
       # treats a set-but-empty APPLE_CERTIFICATE / APPLE_ID as real credentials
